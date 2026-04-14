@@ -7,6 +7,7 @@ import pandas as pd
 from numpy import inf
 from tqdm import tqdm
 import torch.distributed as dist
+from modules.clinical_metrics import compute_evidence_ablation_scores
 
 class BaseTrainer(object):
     def __init__(self, model, criterion, metric_ftns, optimizer, args, lr_scheduler, train_dataloader, val_dataloader,test_dataloader):
@@ -109,26 +110,71 @@ class BaseTrainer(object):
         
         if not os.path.exists(os.path.join(self.checkpoint_dir, 'reports')) and rank==0:
             os.mkdir(os.path.join(self.checkpoint_dir, 'reports'))
+        dist.barrier()
         
         self.model.eval()
+        model_core = self.model.module if hasattr(self.model, 'module') else self.model
         with torch.no_grad():
-            test_gts, test_res = [], []
-            for batch_idx, (images_id, images, reports_ids, reports_masks) in enumerate(tqdm(self.test_dataloader)):
-                images, reports_ids, reports_masks = images.cuda(), reports_ids.cuda(), reports_masks.cuda()
+            test_gts_ids, test_res_ids, test_res_ablate_ids = [], [], []
+            evidence_eval_sum = {}
+            for batch_idx, (images_id, images, reports_ids, reports_masks, clinical_labels) in enumerate(tqdm(self.test_dataloader)):
+                images = images.cuda()
+                reports_ids = reports_ids.cuda()
+                reports_masks = reports_masks.cuda()
+                clinical_labels = clinical_labels.cuda()
                 output = self.model(images, mode='sample')
-                reports = self.model.tokenizer.decode_batch(output.cpu().numpy())
-                ground_truths = self.model.tokenizer.decode_batch(reports_ids[:, 1:].cpu().numpy())
-                test_res.extend(reports)
-                test_gts.extend(ground_truths)
+                test_res_ids.append(output)
+                test_gts_ids.append(reports_ids)
+
+                reports = model_core.tokenizer.decode_batch(output.cpu().numpy())
+                ground_truths = model_core.tokenizer.decode_batch(reports_ids[:, 1:].cpu().numpy())
+                reports_ablate = None
+                if getattr(self.args, 'use_evidence_bottleneck', False) and getattr(self.args, 'eval_evidence_ablation', True):
+                    output_ablate = self.model(images, mode='sample_ablate')
+                    test_res_ablate_ids.append(output_ablate)
+                    reports_ablate = model_core.tokenizer.decode_batch(output_ablate.cpu().numpy())
+                    teacher_forced_output = self.model(images, reports_ids, clinical_labels, mode='train')
+                    _, evidence_details = self.criterion(
+                        teacher_forced_output,
+                        reports_ids,
+                        reports_masks,
+                        return_details=True
+                    )
+                    evidence_details['counterfactual_nll_delta'] = (
+                        evidence_details['counterfactual_nll'] - evidence_details['lm_loss']
+                    )
+                    for key, value in evidence_details.items():
+                        evidence_eval_sum[key] = evidence_eval_sum.get(key, 0.0) + value
                 for i in range(len(reports)):
                     with open(os.path.join(self.checkpoint_dir, 'reports', images_id[i]) + '.txt','w') as f:
                         content = {}
                         content['predict'] = reports[i]
                         content['target'] = ground_truths[i]
+                        if reports_ablate is not None:
+                            content['predict_evidence_ablate'] = reports_ablate[i]
                         f.write(str(content))
+
+            test_res_ids = distributed_concat(torch.cat(test_res_ids,dim=0),len(self.test_dataloader.dataset)).cpu().numpy()
+            test_gts_ids = distributed_concat(torch.cat(test_gts_ids,dim=0),len(self.test_dataloader.dataset)).cpu().numpy()
+            test_gts = model_core.tokenizer.decode_batch(test_gts_ids[:, 1:])
+            test_res = model_core.tokenizer.decode_batch(test_res_ids)
             test_met = self.metric_ftns({i: [gt] for i, gt in enumerate(test_gts)},
                                         {i: [re] for i, re in enumerate(test_res)})
             log.update(**{'test_' + k: v for k, v in test_met.items()})
+            if test_res_ablate_ids:
+                test_res_ablate_ids = distributed_concat(
+                    torch.cat(test_res_ablate_ids, dim=0),
+                    len(self.test_dataloader.dataset)
+                ).cpu().numpy()
+                test_res_ablate = model_core.tokenizer.decode_batch(test_res_ablate_ids)
+                ablate_met = compute_evidence_ablation_scores(
+                    {i: [gt] for i, gt in enumerate(test_gts)},
+                    {i: [re] for i, re in enumerate(test_res)},
+                    {i: [re] for i, re in enumerate(test_res_ablate)}
+                )
+                log.update(**{'test_' + k: v for k, v in ablate_met.items()})
+                for key, value in evidence_eval_sum.items():
+                    log['test_EVIDENCE_' + key] = distributed_mean(value / len(self.test_dataloader))
 
         print('Results in test set')
         for key, value in log.items():
@@ -150,8 +196,10 @@ class BaseTrainer(object):
             record_table = pd.DataFrame()
         else:
             record_table = pd.read_csv(record_path)
-        record_table = record_table.append(self.best_recorder['val'], ignore_index=True)
-        record_table = record_table.append(self.best_recorder['test'], ignore_index=True)
+        record_table = pd.concat(
+            [record_table, pd.DataFrame([self.best_recorder['val'], self.best_recorder['test']])],
+            ignore_index=True
+        )
         record_table.to_csv(record_path, index=False)
 
     def _prepare_device(self, n_gpu_use):
@@ -228,17 +276,25 @@ class Trainer(BaseTrainer):
     def _train_epoch(self, rank):
         dist.barrier()
         train_loss = 0
+        loss_details_sum = {}
         self.model.train()
-        for batch_idx, (images_id, images, reports_ids, reports_masks) in enumerate(tqdm(self.train_dataloader, desc='Training', mininterval=300)):
-            images, reports_ids, reports_masks = images.cuda(), reports_ids.cuda(), reports_masks.cuda()
-            output = self.model(images, reports_ids,  mode='train')
-            loss = self.criterion(output, reports_ids, reports_masks)
+        for batch_idx, (images_id, images, reports_ids, reports_masks, clinical_labels) in enumerate(tqdm(self.train_dataloader, desc='Training', mininterval=300)):
+            images = images.cuda()
+            reports_ids = reports_ids.cuda()
+            reports_masks = reports_masks.cuda()
+            clinical_labels = clinical_labels.cuda()
+            output = self.model(images, reports_ids, clinical_labels, mode='train')
+            loss, loss_details = self.criterion(output, reports_ids, reports_masks, return_details=True)
             train_loss += loss.item()
+            for key, value in loss_details.items():
+                loss_details_sum[key] = loss_details_sum.get(key, 0.0) + value
             self.optimizer.zero_grad()
             loss.backward()
             torch.nn.utils.clip_grad_value_(self.model.parameters(), 0.1)
             self.optimizer.step()
-        log = {'train_loss': train_loss / len(self.train_dataloader)}
+        log = {'train_loss': distributed_mean(train_loss / len(self.train_dataloader))}
+        for key, value in loss_details_sum.items():
+            log['train_' + key] = distributed_mean(value / len(self.train_dataloader))
         self.lr_scheduler.step()
 
         return log
@@ -247,14 +303,33 @@ class Trainer(BaseTrainer):
         dist.barrier()
         self.model.eval()
         with torch.no_grad():
-            val_gts_ids, val_res_ids = [], []
-            for batch_idx, (images_id, images, reports_ids, reports_masks) in enumerate(tqdm(self.val_dataloader,desc='Validating', mininterval=300)):
-                images, reports_ids, reports_masks = images.cuda(), reports_ids.cuda(), reports_masks.cuda()
+            val_gts_ids, val_res_ids, val_res_ablate_ids = [], [], []
+            evidence_eval_sum = {}
+            for batch_idx, (images_id, images, reports_ids, reports_masks, clinical_labels) in enumerate(tqdm(self.val_dataloader,desc='Validating', mininterval=300)):
+                images = images.cuda()
+                reports_ids = reports_ids.cuda()
+                reports_masks = reports_masks.cuda()
+                clinical_labels = clinical_labels.cuda()
                 # print('start eval...')
                 output = self.model(images,  mode='sample')
                 
                 val_res_ids.append(output)    #predict
                 val_gts_ids.append(reports_ids) #ground truth
+                if getattr(self.args, 'use_evidence_bottleneck', False) and getattr(self.args, 'eval_evidence_ablation', True):
+                    output_ablate = self.model(images, mode='sample_ablate')
+                    val_res_ablate_ids.append(output_ablate)
+                    teacher_forced_output = self.model(images, reports_ids, clinical_labels, mode='train')
+                    _, evidence_details = self.criterion(
+                        teacher_forced_output,
+                        reports_ids,
+                        reports_masks,
+                        return_details=True
+                    )
+                    evidence_details['counterfactual_nll_delta'] = (
+                        evidence_details['counterfactual_nll'] - evidence_details['lm_loss']
+                    )
+                    for key, value in evidence_details.items():
+                        evidence_eval_sum[key] = evidence_eval_sum.get(key, 0.0) + value
             
             val_res_ids = distributed_concat(torch.cat(val_res_ids,dim=0),len(self.val_dataloader.dataset)).cpu().numpy()
             val_gts_ids = distributed_concat(torch.cat(val_gts_ids,dim=0),len(self.val_dataloader.dataset)).cpu().numpy()
@@ -263,19 +338,52 @@ class Trainer(BaseTrainer):
             val_met = self.metric_ftns({i: [gt] for i, gt in enumerate(val_gts)},
                                        {i: [re] for i, re in enumerate(val_res)})
             log.update(**{'val_' + k: v for k, v in val_met.items()})
+            if val_res_ablate_ids:
+                val_res_ablate_ids = distributed_concat(
+                    torch.cat(val_res_ablate_ids, dim=0),
+                    len(self.val_dataloader.dataset)
+                ).cpu().numpy()
+                val_res_ablate = self.model.module.tokenizer.decode_batch(val_res_ablate_ids)
+                val_ablate_met = compute_evidence_ablation_scores(
+                    {i: [gt] for i, gt in enumerate(val_gts)},
+                    {i: [re] for i, re in enumerate(val_res)},
+                    {i: [re] for i, re in enumerate(val_res_ablate)}
+                )
+                log.update(**{'val_' + k: v for k, v in val_ablate_met.items()})
+                for key, value in evidence_eval_sum.items():
+                    log['val_EVIDENCE_' + key] = distributed_mean(value / len(self.val_dataloader))
         return log
             
     def _test_epoch(self, rank, log):
         dist.barrier()
         self.model.eval()
         with torch.no_grad():
-            test_gts_ids, test_res_ids = [], []
-            for batch_idx, (images_id, images, reports_ids, reports_masks) in enumerate(tqdm(self.test_dataloader,desc='Testing', mininterval=300)):
-                images, reports_ids, reports_masks = images.cuda(), reports_ids.cuda(), reports_masks.cuda()
+            test_gts_ids, test_res_ids, test_res_ablate_ids = [], [], []
+            evidence_eval_sum = {}
+            for batch_idx, (images_id, images, reports_ids, reports_masks, clinical_labels) in enumerate(tqdm(self.test_dataloader,desc='Testing', mininterval=300)):
+                images = images.cuda()
+                reports_ids = reports_ids.cuda()
+                reports_masks = reports_masks.cuda()
+                clinical_labels = clinical_labels.cuda()
                 output = self.model(images,  mode='sample')
 
                 test_res_ids.append(output)    #predict
                 test_gts_ids.append(reports_ids) #ground truth
+                if getattr(self.args, 'use_evidence_bottleneck', False) and getattr(self.args, 'eval_evidence_ablation', True):
+                    output_ablate = self.model(images, mode='sample_ablate')
+                    test_res_ablate_ids.append(output_ablate)
+                    teacher_forced_output = self.model(images, reports_ids, clinical_labels, mode='train')
+                    _, evidence_details = self.criterion(
+                        teacher_forced_output,
+                        reports_ids,
+                        reports_masks,
+                        return_details=True
+                    )
+                    evidence_details['counterfactual_nll_delta'] = (
+                        evidence_details['counterfactual_nll'] - evidence_details['lm_loss']
+                    )
+                    for key, value in evidence_details.items():
+                        evidence_eval_sum[key] = evidence_eval_sum.get(key, 0.0) + value
             test_res_ids = distributed_concat(torch.cat(test_res_ids,dim=0),len(self.test_dataloader.dataset)).cpu().numpy()
             test_gts_ids = distributed_concat(torch.cat(test_gts_ids,dim=0),len(self.test_dataloader.dataset)).cpu().numpy()
 
@@ -283,6 +391,20 @@ class Trainer(BaseTrainer):
             test_met = self.metric_ftns({i: [gt] for i, gt in enumerate(test_gts)},
                                         {i: [re] for i, re in enumerate(test_res)})
             log.update(**{'test_' + k: v for k, v in test_met.items()})
+            if test_res_ablate_ids:
+                test_res_ablate_ids = distributed_concat(
+                    torch.cat(test_res_ablate_ids, dim=0),
+                    len(self.test_dataloader.dataset)
+                ).cpu().numpy()
+                test_res_ablate = self.model.module.tokenizer.decode_batch(test_res_ablate_ids)
+                test_ablate_met = compute_evidence_ablation_scores(
+                    {i: [gt] for i, gt in enumerate(test_gts)},
+                    {i: [re] for i, re in enumerate(test_res)},
+                    {i: [re] for i, re in enumerate(test_res_ablate)}
+                )
+                log.update(**{'test_' + k: v for k, v in test_ablate_met.items()})
+                for key, value in evidence_eval_sum.items():
+                    log['test_EVIDENCE_' + key] = distributed_mean(value / len(self.test_dataloader))
 
 
         return log
@@ -294,3 +416,12 @@ def distributed_concat(tensor, num_total_examples):
     concat = torch.cat(output_tensors, dim=0)
     # truncate the dummy elements added by SequentialDistributedSampler
     return concat[:num_total_examples]
+
+
+def distributed_mean(value):
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    value_tensor = torch.tensor(float(value), device=device)
+    if torch.distributed.is_available() and torch.distributed.is_initialized():
+        torch.distributed.all_reduce(value_tensor, op=torch.distributed.ReduceOp.SUM)
+        value_tensor = value_tensor / torch.distributed.get_world_size()
+    return value_tensor.item()

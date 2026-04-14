@@ -52,11 +52,17 @@ class R2DataLoader(DataLoader):
 
     @staticmethod
     def collate_fn(data):
-        images_id, images, reports_ids, reports_masks, seq_lengths= zip(*data)
+        images_id, images, reports_ids, reports_masks, clinical_labels, seq_lengths= zip(*data)
         
         images = images[0].unsqueeze(0)
 
-        return images_id, images, torch.LongTensor(reports_ids), torch.FloatTensor(reports_masks)
+        return (
+            images_id,
+            images,
+            torch.LongTensor(reports_ids),
+            torch.FloatTensor(reports_masks),
+            torch.LongTensor(clinical_labels)
+        )
 
 
 class SequentialDistributedSampler(torch.utils.data.sampler.Sampler):

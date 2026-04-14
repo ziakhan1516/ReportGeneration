@@ -63,9 +63,20 @@ longer pathology reports compared to ARCH which only describes small patches.
 
 ## Running Experiments
 Experiments can be run using the following generic command-line:
+
+### Research extension
+This fork includes an optional Counterfactual Clinical Evidence Graph Planner MI-Gen variant for report-facing evidence selection after the PAM-enhanced WSI encoder. See [METHODOLOGY_EXTENSION.md](METHODOLOGY_EXTENSION.md) for the rationale, literature basis, and ablation commands.
+
+The training code now also reports rule-based clinical entity metrics, HER2/subtype semantic extraction metrics, evidence-ablation sensitivity, separate loss components, and a dataset sanity check before training.
+
 ### Training model
 ```shell
-python main.py --mode 'Train' --n_gpu <GPUs to be used, e.g '0,1,2,3' for 4 cards training> --image_dir <SLIDE FEATURE PATH> --ann_path <CAPTION PATH> --split_path <PATH to the directory containing the train/val/test splits> 
+python main.py --mode 'Train' --n_gpu <GPUs to be used, e.g '0,1,2,3' for 4 cards training> --image_dir <SLIDE FEATURE PATH> --ann_path <CAPTION PATH> --split_path <PATH to the directory containing the train/val/test splits>
+```
+
+### Training research variant
+```shell
+python main.py --mode 'Train' --use_evidence_bottleneck True --use_semantic_planner True --semantic_planner_weight 0.1 --clinical_graph_steps 2 --graph_consistency_weight 0.01 --num_evidence_tokens 64 --evidence_diversity_weight 0.01 --evidence_counterfactual_weight 0.05 --evidence_counterfactual_margin 0.2 --n_gpu <GPUs> --image_dir <SLIDE FEATURE PATH> --ann_path <CAPTION PATH> --split_path <SPLIT CSV>
 ```
 ### Testing model
 ```shell

@@ -11,6 +11,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .att_model import pack_wrapper, AttModel
+from .clinical_graph_planner import ClinicalEvidenceGraphPlanner
+from .clinical_metrics import CLINICAL_LABEL_SPECS
 
 
 def clones(module, N):
@@ -227,6 +229,25 @@ class PAM(nn.Module):
         return x
 
 
+class EvidenceQueryBottleneck(nn.Module):
+    def __init__(self, d_model, num_queries, num_heads, d_ff, dropout):
+        super(EvidenceQueryBottleneck, self).__init__()
+        self.queries = nn.Parameter(torch.randn(1, num_queries, d_model))
+        self.cross_attn = MultiHeadedAttention(num_heads, d_model, dropout)
+        self.feed_forward = PositionwiseFeedForward(d_model, d_ff, dropout)
+        self.sublayer = clones(SublayerConnection(d_model, dropout), 2)
+        self.norm = LayerNorm(d_model)
+        self.last_attention = None
+
+    def forward(self, memory, memory_mask=None):
+        batch_size = memory.size(0)
+        queries = self.queries.expand(batch_size, -1, -1)
+        queries = self.sublayer[0](queries, lambda x: self.cross_attn(x, memory, memory, memory_mask))
+        self.last_attention = self.cross_attn.attn
+        queries = self.sublayer[1](queries, self.feed_forward)
+        return self.norm(queries)
+
+
 class EncoderDecoder(AttModel):
 
     def make_model(self, tgt_vocab):
@@ -265,6 +286,36 @@ class EncoderDecoder(AttModel):
         self.model = self.make_model(tgt_vocab)
         self.logit = nn.Linear(args.d_model, tgt_vocab)
         self.logit_mesh = nn.Linear(args.d_model, args.d_model)
+        self.use_evidence_bottleneck = getattr(args, 'use_evidence_bottleneck', False)
+        self.evidence_return_patches = getattr(args, 'evidence_return_patches', True)
+        self.evidence_diversity_weight = getattr(args, 'evidence_diversity_weight', 0.0)
+        self.evidence_sparsity_weight = getattr(args, 'evidence_sparsity_weight', 0.0)
+        self.evidence_counterfactual_weight = getattr(args, 'evidence_counterfactual_weight', 0.0)
+        self.evidence_counterfactual_margin = getattr(args, 'evidence_counterfactual_margin', 0.0)
+        self.use_semantic_planner = (
+            self.use_evidence_bottleneck and getattr(args, 'use_semantic_planner', False)
+        )
+        self.semantic_planner_weight = getattr(args, 'semantic_planner_weight', 0.0)
+        self.graph_consistency_weight = getattr(args, 'graph_consistency_weight', 0.0)
+        self.evidence_aux_loss = None
+        self.graph_consistency_loss = None
+        self.ablate_evidence_during_sampling = False
+        if self.use_evidence_bottleneck:
+            self.evidence_bottleneck = EvidenceQueryBottleneck(
+                args.d_model,
+                args.num_evidence_tokens,
+                args.num_heads,
+                args.d_ff,
+                args.dropout
+            )
+        if self.use_semantic_planner:
+            self.clinical_graph_planner = ClinicalEvidenceGraphPlanner(
+                args.d_model,
+                args.dropout,
+                getattr(args, 'clinical_graph_steps', 2)
+            )
+            self.semantic_logits = None
+            self.semantic_graph_attention = None
         
     def init_hidden(self, bsz):
         return []
@@ -273,6 +324,9 @@ class EncoderDecoder(AttModel):
         att_feats = pad_tokens(att_feats)
         att_feats, seq, _, att_masks, seq_mask, _= self._prepare_feature_forward(att_feats, att_masks, meshes)
         memory = self.model.encode(att_feats, att_masks)
+        memory, att_masks = self._apply_evidence_bottleneck(memory, att_masks)
+        if self.ablate_evidence_during_sampling and self.use_evidence_bottleneck:
+            memory = self._ablate_evidence(memory)
 
         return fc_feats[..., :1], att_feats[..., :1], memory, att_masks
 
@@ -331,13 +385,29 @@ class EncoderDecoder(AttModel):
 
         return att_feats, seq, meshes, att_masks, seq_mask, meshes_mask
 
-    def _forward(self, fc_feats, att_feats,  report_ids, att_masks=None):
+    def _forward(self, fc_feats, att_feats,  report_ids, clinical_labels=None, att_masks=None):
         att_feats, report_ids, att_masks, report_mask = self._prepare_feature_mesh(att_feats, att_masks, report_ids)
-        out = self.model(att_feats,report_ids, att_masks, report_mask)
+        memory = self.model.encode(att_feats, att_masks)
+        memory, att_masks = self._apply_evidence_bottleneck(memory, att_masks)
+        out = self.model.decode(memory, att_masks, report_ids, report_mask)
 
         outputs = F.log_softmax(self.logit(out), dim=-1)
 
-
+        if self.use_evidence_bottleneck:
+            result = {'logprobs': outputs, 'aux_loss': self.evidence_aux_loss}
+            if self.use_semantic_planner:
+                result['semantic_logits'] = self.semantic_logits
+                result['clinical_labels'] = clinical_labels
+                result['semantic_weight'] = self.semantic_planner_weight
+                result['graph_consistency_loss'] = self.graph_consistency_loss
+                result['graph_consistency_weight'] = self.graph_consistency_weight
+            if self.evidence_counterfactual_weight > 0:
+                counterfactual_memory = self._ablate_evidence(memory.detach())
+                counterfactual_out = self.model.decode(counterfactual_memory, att_masks, report_ids, report_mask)
+                result['counterfactual_logprobs'] = F.log_softmax(self.logit(counterfactual_out), dim=-1)
+                result['counterfactual_weight'] = self.evidence_counterfactual_weight
+                result['counterfactual_margin'] = self.evidence_counterfactual_margin
+            return result
         return outputs
 
     def core(self, it, fc_feats_ph, att_feats_ph, memory, state, mask):
@@ -353,4 +423,92 @@ class EncoderDecoder(AttModel):
 
         att_feats, _, att_masks, _ = self._prepare_feature_mesh(att_feats, att_masks)
         out = self.model.encode(att_feats,att_masks)
+        out, _ = self._apply_evidence_bottleneck(out, att_masks)
         return out
+
+    def _sample_ablate(self, fc_feats, att_feats, meshes=None, att_masks=None):
+        old_value = self.ablate_evidence_during_sampling
+        self.ablate_evidence_during_sampling = True
+        try:
+            return self._sample(fc_feats, att_feats, meshes=meshes, att_masks=att_masks)
+        finally:
+            self.ablate_evidence_during_sampling = old_value
+
+    def _apply_evidence_bottleneck(self, memory, memory_mask=None):
+        if not self.use_evidence_bottleneck:
+            return memory, memory_mask
+
+        evidence_tokens = self.evidence_bottleneck(memory, memory_mask)
+        self.evidence_aux_loss = self._evidence_regularization(evidence_tokens)
+        semantic_tokens = None
+        if self.use_semantic_planner:
+            semantic_tokens = self._semantic_planner_tokens(evidence_tokens)
+        evidence_mask = memory.new_ones(
+            (memory.size(0), 1, evidence_tokens.size(1)),
+            dtype=memory_mask.dtype if memory_mask is not None else torch.long
+        )
+        if memory_mask is None:
+            memory_mask = memory.new_ones((memory.size(0), 1, memory.size(1)), dtype=evidence_mask.dtype)
+
+        if semantic_tokens is not None:
+            semantic_mask = memory.new_ones(
+                (memory.size(0), 1, semantic_tokens.size(1)),
+                dtype=memory_mask.dtype
+            )
+            evidence_tokens = torch.cat([semantic_tokens, evidence_tokens], dim=1)
+            evidence_mask = torch.cat([semantic_mask, evidence_mask], dim=-1)
+
+        if self.evidence_return_patches:
+            return torch.cat([evidence_tokens, memory], dim=1), torch.cat([evidence_mask, memory_mask], dim=-1)
+        return evidence_tokens, evidence_mask
+
+    def _ablate_evidence(self, memory):
+        num_queries = self.evidence_bottleneck.queries.size(1)
+        if self.use_semantic_planner:
+            num_queries += len(CLINICAL_LABEL_SPECS)
+        counterfactual_memory = memory.clone()
+        if self.evidence_return_patches and memory.size(1) > num_queries:
+            patch_summary = memory[:, num_queries:, :].mean(dim=1, keepdim=True)
+            counterfactual_memory[:, :num_queries, :] = patch_summary
+        else:
+            counterfactual_memory.zero_()
+        return counterfactual_memory
+
+    def _semantic_planner_tokens(self, evidence_tokens):
+        planner_output = self.clinical_graph_planner(evidence_tokens)
+        self.semantic_logits = planner_output['logits']
+        self.semantic_graph_attention = planner_output['attention']
+        self.graph_consistency_loss = planner_output['graph_consistency_loss']
+        return planner_output['tokens']
+
+    def _evidence_regularization(self, evidence_tokens):
+        aux_loss = evidence_tokens.new_tensor(0.0)
+        num_queries = evidence_tokens.size(1)
+        if num_queries <= 1:
+            return aux_loss
+
+        eye = torch.eye(num_queries, device=evidence_tokens.device).unsqueeze(0)
+
+        if self.evidence_diversity_weight > 0:
+            token_basis = F.normalize(evidence_tokens, p=2, dim=-1)
+            token_gram = torch.matmul(token_basis, token_basis.transpose(1, 2))
+            token_loss = ((token_gram - eye) ** 2).sum(dim=(1, 2)) / (num_queries * (num_queries - 1))
+            aux_loss = aux_loss + self.evidence_diversity_weight * token_loss.mean()
+
+            attention = self.evidence_bottleneck.last_attention
+            if attention is not None:
+                attention = attention.mean(dim=1)
+                attention_basis = F.normalize(attention, p=2, dim=-1)
+                attention_gram = torch.matmul(attention_basis, attention_basis.transpose(1, 2))
+                attention_loss = ((attention_gram - eye) ** 2).sum(dim=(1, 2)) / (num_queries * (num_queries - 1))
+                aux_loss = aux_loss + self.evidence_diversity_weight * attention_loss.mean()
+
+        if (self.evidence_sparsity_weight > 0 and
+                self.evidence_bottleneck.last_attention is not None and
+                self.evidence_bottleneck.last_attention.size(-1) > 1):
+            attention = self.evidence_bottleneck.last_attention.mean(dim=1).clamp_min(1e-8)
+            entropy = -(attention * attention.log()).sum(dim=-1)
+            entropy = entropy / math.log(attention.size(-1))
+            aux_loss = aux_loss + self.evidence_sparsity_weight * entropy.mean()
+
+        return aux_loss

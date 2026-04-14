@@ -48,16 +48,18 @@ class R2GenModel(nn.Module):
         params = sum([np.prod(p.size()) for p in model_parameters])
         return super().__str__() + '\nTrainable parameters: {}'.format(params)
 
-    def forward_brca(self, images, targets=None, mode='train'):
+    def forward_brca(self, images, targets=None, clinical_labels=None, mode='train'):
 
         att_feats = images  # shape 1*N*384
         att_feats = torch.cat([self.prompt,att_feats],dim=1)
         fc_feats = torch.sum(att_feats,dim=1) #shape 1*384
 
         if mode == 'train':
-            output = self.encoder_decoder(fc_feats, att_feats, targets, mode='forward')
+            output = self.encoder_decoder(fc_feats, att_feats, targets, clinical_labels, mode='forward')
         elif mode == 'sample':
             output, _ = self.encoder_decoder(fc_feats, att_feats, mode='sample')
+        elif mode == 'sample_ablate':
+            output, _ = self.encoder_decoder(fc_feats, att_feats, mode='sample_ablate')
         elif mode == 'encode':
             output = self.encoder_decoder(fc_feats, att_feats, mode='encode')
 

@@ -2,6 +2,8 @@ from pycocoevalcap.bleu.bleu import Bleu
 from pycocoevalcap.meteor.meteor import Meteor
 from pycocoevalcap.rouge.rouge import Rouge
 
+from modules.clinical_metrics import compute_clinical_scores
+
 
 def compute_scores(gts, res):
     """
@@ -30,4 +32,5 @@ def compute_scores(gts, res):
                 eval_res[m] = sc
         else:
             eval_res[method] = score
+    eval_res.update(compute_clinical_scores(gts, res))
     return eval_res

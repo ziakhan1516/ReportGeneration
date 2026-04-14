@@ -62,6 +62,32 @@ def parse_agrs():
     parser.add_argument('--suppress_UNK', type=int, default=1, help='suppress UNK tokens in the decoding.')
     parser.add_argument('--block_trigrams', type=int, default=1, help='whether to use block trigrams.')
 
+    # Research variant: Counterfactual Clinical Evidence Graph Planner for MI-Gen
+    parser.add_argument('--use_evidence_bottleneck', type=str, default='False',
+                        help='enable the counterfactual clinical evidence graph planner variant for WSI report generation.')
+    parser.add_argument('--num_evidence_tokens', type=int, default=64,
+                        help='number of learned diagnostic evidence tokens used by the bottleneck.')
+    parser.add_argument('--evidence_return_patches', type=str, default='True',
+                        help='whether the decoder attends to both evidence tokens and dense patch tokens.')
+    parser.add_argument('--evidence_diversity_weight', type=float, default=0.01,
+                        help='weight for evidence-token and attention-map diversity regularization.')
+    parser.add_argument('--evidence_sparsity_weight', type=float, default=0.0,
+                        help='optional weight for entropy regularization on evidence attention maps.')
+    parser.add_argument('--evidence_counterfactual_weight', type=float, default=0.05,
+                        help='weight for counterfactual necessity loss when evidence tokens are ablated.')
+    parser.add_argument('--evidence_counterfactual_margin', type=float, default=0.2,
+                        help='minimum NLL increase expected after ablating evidence tokens.')
+    parser.add_argument('--eval_evidence_ablation', type=str, default='True',
+                        help='run test-time evidence ablation metrics when the evidence bottleneck is enabled.')
+    parser.add_argument('--use_semantic_planner', type=str, default='True',
+                        help='add weakly supervised clinical semantic planner tokens before decoding.')
+    parser.add_argument('--semantic_planner_weight', type=float, default=0.1,
+                        help='weight for weak clinical semantic planner supervision.')
+    parser.add_argument('--clinical_graph_steps', type=int, default=2,
+                        help='number of graph message passing steps in the clinical evidence planner.')
+    parser.add_argument('--graph_consistency_weight', type=float, default=0.01,
+                        help='weight for clinical graph consistency regularization.')
+
     # Trainer settings
     parser.add_argument('--n_gpu', type=str, default='0', help='the  gpus to be used.')
     parser.add_argument('--epochs', type=int, default=60, help='the number of training epochs.')
@@ -103,6 +129,8 @@ def parse_agrs():
             vars(args)[arg] = True
         elif vars(args)[arg] == 'False':
             vars(args)[arg] = False
+    if args.batch_size != 1:
+        raise ValueError('This WSI bag collate path currently supports --batch_size 1 only.')
     return args
 
 def setup(rank, world_size):
@@ -124,6 +152,34 @@ def init_seeds(seed=0, cuda_deterministic=True):
     else:  # faster, less reproducible
         torch.backends.cudnn.deterministic = False
         torch.backends.cudnn.benchmark = True
+
+
+def dataset_sanity_check(args, dataloaders):
+    print('Dataset sanity check')
+    for split, dataloader in dataloaders.items():
+        dataset = dataloader.dataset
+        print(f'\t{split:5s} samples: {len(dataset)}')
+        if len(dataset) == 0:
+            raise RuntimeError(f'{split} dataset is empty. Check --image_dir, --ann_path, and --split_path.')
+
+        word_lengths = [len(example.get('report', '').split()) for example in dataset.examples]
+        token_lengths = [sum(example.get('mask', [])) for example in dataset.examples]
+        print(
+            f'\t{split:5s} report words min/mean/max: '
+            f'{min(word_lengths)}/{np.mean(word_lengths):.1f}/{max(word_lengths)}'
+        )
+        print(
+            f'\t{split:5s} token ids non-pad min/mean/max: '
+            f'{min(token_lengths)}/{np.mean(token_lengths):.1f}/{max(token_lengths)}'
+        )
+
+        first = dataset.examples[0]
+        feature = torch.load(first['image_path'], map_location='cpu')
+        print(f'\t{split:5s} first feature: id={first["id"]}, shape={tuple(feature.shape)}')
+        if feature.ndim != 2:
+            raise RuntimeError(f'Expected feature tensor [num_patches, dim], got {tuple(feature.shape)}')
+        if feature.shape[-1] != args.d_vf:
+            raise RuntimeError(f'Feature dim {feature.shape[-1]} does not match --d_vf {args.d_vf}.')
     
 def main(local_rank, world_size):
     args = parse_agrs()
@@ -145,6 +201,9 @@ def main(local_rank, world_size):
     train_dataloader = R2DataLoader(args, tokenizer, split='train', shuffle=False)
     val_dataloader = R2DataLoader(args, tokenizer, split='val', shuffle=False)
     test_dataloader = R2DataLoader(args, tokenizer, split='test', shuffle=False)
+    if local_rank == 0:
+        dataset_sanity_check(args, {'train': train_dataloader, 'val': val_dataloader, 'test': test_dataloader})
+    dist.barrier()
 
     # build model architecture
     model = R2GenModel(args, tokenizer).to(local_rank)
@@ -176,6 +235,7 @@ def main(local_rank, world_size):
     if not os.path.exists(checkpoint_dir):
         if local_rank == 0:
             os.makedirs(checkpoint_dir)
+    dist.barrier()
             
     if args.mode == 'Train':
         trainer.train(local_rank)

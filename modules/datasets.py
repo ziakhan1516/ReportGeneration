@@ -5,6 +5,7 @@ from PIL import Image
 from torch.utils.data import Dataset
 import pandas as pd
 import numpy as np
+from modules.clinical_metrics import extract_clinical_label_ids
 class BaseDataset(Dataset):
     def __init__(self, args, tokenizer, split, transform=None):
         self.image_dir = args.image_dir 
@@ -39,12 +40,21 @@ class BaseDataset(Dataset):
             file_name = os.path.join(root, dir, 'annotation')
 
             anno = json.loads(open(file_name, 'r').read())
-            report_ids = tokenizer(anno)
+            report_ids = tokenizer(anno)[:self.max_seq_length]
+            report_masks = [1] * len(report_ids)
             if len(report_ids) < self.max_seq_length:
                 padding = [0] * (self.max_seq_length-len(report_ids))  
                 report_ids.extend(padding)
-            #report_ids = tokenizer(anno)[:self.max_seq_length]
-            self.examples.append({'id':dir, 'image_path': image_path+'.pt','report': anno, 'split': self.split,'ids':report_ids, 'mask': [1]*len(report_ids)})
+                report_masks.extend(padding)
+            self.examples.append({
+                'id':dir,
+                'image_path': image_path+'.pt',
+                'report': anno,
+                'split': self.split,
+                'ids':report_ids,
+                'mask': report_masks,
+                'clinical_labels': extract_clinical_label_ids(anno)
+            })
 
         
         print(f'The size of {self.split} dataset: {len(self.examples)}')
@@ -65,11 +75,12 @@ class TcgaImageDataset(BaseDataset):
         image = image[:self.max_fea_length]
         report_ids = example['ids']
         report_masks = example['mask']
+        clinical_labels = example['clinical_labels']
 
         seq_length = len(report_ids)
 
 
-        sample = (image_id, image, report_ids, report_masks, seq_length)
+        sample = (image_id, image, report_ids, report_masks, clinical_labels, seq_length)
         return sample
 
 
